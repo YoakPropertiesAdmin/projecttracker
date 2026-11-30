@@ -2257,6 +2257,7 @@ function JobDetailModal({ ctx, job, onClose }) {
   const [name, setName] = useState(job?.customerName || "");
   const [phone, setPhone] = useState(job?.customerPhone || "");
   const [email, setEmail] = useState(job?.customerEmail || "");
+  const [addr, setAddr] = useState(job?.customerAddress || "");
   const [projNo, setProjNo] = useState(job?.ghlProjectDisplayId || "");
   const [cpForm, setCpForm] = useState({ amount: "", date: new Date().toISOString().slice(0, 10), method: PAYMENT_METHODS[0], note: "", paymentType: "" });
   // The Apply credit form. Closed by default so the payment form stays the
@@ -2323,6 +2324,17 @@ function JobDetailModal({ ctx, job, onClose }) {
   const commitContact = (key, value, current) => {
     const next = value.trim();
     if (next !== (current || "")) updateJob(job.id, { [key]: next });
+  };
+
+  // The job address is TradeDesk's once the job exists (2026-11-30): GHL only
+  // fills it while it is blank, so a correction made here sticks. An edit
+  // also goes out to the GHL Jobs/Projects records (jobs_ghl_object_upd).
+  // An empty box snaps back, like the name: every job needs a site address.
+  const commitAddress = () => {
+    const next = addr.replace(/\s+/g, " ").trim();
+    if (!next) { setAddr(job.customerAddress || ""); return; }
+    if (next !== addr) setAddr(next);
+    if (next !== (job.customerAddress || "")) updateJob(job.id, { customerAddress: next });
   };
 
   // The GHL project # is what lets a contract arriving from GHL attach to this
@@ -2672,7 +2684,21 @@ function JobDetailModal({ ctx, job, onClose }) {
           <JobAgeStatus job={job} />
         </div>
 
-        <div className="td-info-row"><Building2 size={14} /> {job.customerAddress}</div>
+        {canManage ? (
+          <div className="td-info-row td-contact-edit">
+            <Building2 size={14} />
+            <input className="td-input td-input-addr" value={addr} placeholder="Job address"
+              aria-label="Job address" autoComplete="off"
+              onChange={(e) => setAddr(e.target.value)}
+              onBlur={commitAddress}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+                if (e.key === "Escape") { e.stopPropagation(); setAddr(job.customerAddress || ""); }
+              }} />
+          </div>
+        ) : (
+          <div className="td-info-row"><Building2 size={14} /> {job.customerAddress || "\u2014"}</div>
+        )}
         {canManage ? (
           <div className="td-info-row td-contact-edit">
             <Phone size={14} />
@@ -6895,6 +6921,7 @@ function GlobalStyle() {
       .td-contact-edit { flex-wrap: wrap; margin-bottom: 8px; }
       .td-contact-edit .td-input { flex: 1 1 150px; min-width: 0; max-width: 250px;
         padding: 5px 8px; font-size: 13px; }
+      .td-contact-edit .td-input-addr { flex: 1 1 320px; max-width: 524px; }
       /* The same grid for a project manager, with the values set as text. Kept
          on the identical field frame so the card does not change shape. */
       .td-deal-ro-value { font-size: 13.5px; font-weight: 600; color: #3A352E;
