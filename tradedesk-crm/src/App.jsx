@@ -415,7 +415,7 @@ const DONE_STAGE_KEYS = new Set(["completed", "closed"]);
 const needsCompletedDate = (job) => Boolean(job) && DONE_STAGE_KEYS.has(job.stage) && !job.completedDate;
 
 const PAYMENT_METHODS = ["Check", "ACH / Bank Transfer", "Credit Card", "Cash", "Financing"];
-const VENDOR_CATEGORIES = ["Materials", "Subcontractor Labor", "Permit / Fees", "Equipment / Dumpster", "Other"];
+const VENDOR_CATEGORIES = ["Materials", "Subcontractor Labor", "Permit / Fees", "Equipment / Dumpster", "Digital Measurements", "Hand Measurements", "Other"];
 
 const STORAGE_KEY = "tradedesk-job-tracker-v1";
 
