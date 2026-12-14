@@ -197,7 +197,7 @@ function renderFlags(payload: any) {
     section("Jobs missing a Project ID",
       "Rehab jobs need their GHL project # so GHL can match them instead of creating a second job. Add it on the job in TradeDesk.", jobRows) +
     section("GHL Jobs / Projects that differ from TradeDesk",
-      "The check only reports; nothing was changed. A normal TradeDesk edit pushes the fix, or ask Claude to resync the record.", checkRows) +
+      "The check only reports; nothing was changed. A normal TradeDesk edit pushes the fix, or ask an admin to resync the record.", checkRows) +
     `<p style="margin:20px 0 0;color:#8A8478;font-size:12px;">Each item drops off once it matches.</p>` +
     `</div></body></html>`;
   const text = [subject, ""]

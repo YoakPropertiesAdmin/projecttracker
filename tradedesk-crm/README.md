@@ -1,5 +1,7 @@
 # TradeDesk — Job & Payment Tracker
 
+Author: Joshua Egan
+
 A focused project tracker for a home exterior company (roofing, siding,
 windows, doors). It's meant to become the office-side companion to
 **JobGuzzler**: JobGuzzler's mobile app handles the field/crew side, this
