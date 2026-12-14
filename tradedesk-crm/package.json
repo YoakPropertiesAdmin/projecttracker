@@ -2,6 +2,7 @@
   "name": "tradedesk-crm",
   "private": true,
   "version": "0.1.0",
+  "author": "Joshua Egan",
   "type": "module",
   "scripts": {
     "dev": "vite",
