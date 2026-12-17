@@ -10,6 +10,8 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
  *                 and GHL Job/Project records that differ from TradeDesk (ghl_drift / ghl_missing / ghl_extra)
  *   health_alert  health monitor (row written by health_run_checks(); content in payload):
  *                 newly opened findings and findings that cleared since the last alert
+ *   pm_assigned   someone was made Project manager on a job (row written by notify_pm_assigned();
+ *                 content in payload, built by pm_assigned_payload())
  */
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -266,6 +268,70 @@ function renderHealth(payload: any) {
   return { subject, html, text };
 }
 
+const TRADE: Record<string, string> = {
+  roofing: "Roofing", siding: "Siding", windows: "Windows", doors: "Doors", gutters: "Gutters",
+  soffit_fascia: "Soffit & fascia", other: "Other", combo: "Combo",
+};
+
+/** Project manager assignment: one job, sent to the person who was assigned. */
+function renderPmAssigned(p: any) {
+  const ref = p?.project_ref ? "#" + p.project_ref : "JOB-" + String(p?.job_number ?? "?").padStart(4, "0");
+  const who = p?.customer_name || "(no name)";
+  const first = String(p?.pm_name || "").trim().split(/\s+/)[0];
+  const subject = (first ? first + ", you're" : "You're") + " the project manager on " + ref + " " + who;
+  const trades = Array.isArray(p?.trades) ? p.trades.map((t: string) => TRADE[t] || t).join(", ") : "";
+  const when = p?.assigned_at
+    ? new Date(p.assigned_at).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET"
+    : "";
+  const app = p?.app_url || "https://www.renewhomeext.com";
+
+  const row = (label: string, value: string) => !value ? "" :
+    `<tr><td style="padding:7px 14px 7px 0;color:#6E675C;font-size:14px;">${esc(label)}</td>` +
+    `<td style="padding:7px 0;font-size:14px;text-align:right;">${esc(value)}</td></tr>`;
+
+  const html =
+    `<!doctype html><html><body style="margin:0;padding:24px;background:#F5F2EC;` +
+    `font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#3A352E;">` +
+    `<div style="max-width:560px;margin:0 auto;background:#fff;border-radius:11px;padding:26px 28px;">` +
+    `<div style="font-size:12px;letter-spacing:.07em;text-transform:uppercase;color:#8A8478;">New project assignment</div>` +
+    `<h1 style="margin:4px 0 2px;font-size:21px;">${esc(who)}</h1>` +
+    `<div style="color:#6E675C;font-size:14px;margin-bottom:18px;">${esc(ref)}` +
+    (p?.customer_address ? " · " + esc(p.customer_address) : "") + `</div>` +
+    `<p style="margin:0 0 18px;font-size:15px;line-height:1.5;">` +
+    `${esc(p?.pm_name || "You")}, you've been assigned as the project manager on this job` +
+    (p?.assigned_by ? ` by ${esc(p.assigned_by)}` : "") + `.</p>` +
+    `<table style="width:100%;border-collapse:collapse;border-top:1px solid #EBE6DC;">` +
+    row("Job", ref + (p?.project_ref ? "  (JOB-" + String(p.job_number).padStart(4, "0") + ")" : "")) +
+    row("Stage", p?.stage || "") +
+    row("Trades", trades) +
+    row("Contract amount", p?.contract_amount != null ? money(p.contract_amount) : "") +
+    `</table>` +
+    `<p style="margin:22px 0 0;"><a href="${esc(app)}" style="display:inline-block;padding:10px 18px;border-radius:7px;` +
+    `background:#3A352E;color:#fff;text-decoration:none;font-size:14px;font-weight:600;">Open TradeDesk</a></p>` +
+    `<p style="margin:18px 0 0;color:#8A8478;font-size:12px;line-height:1.6;">` +
+    `Find the job on the board by ${esc(ref)}. Assigned ${esc(when)}. ` +
+    (p?.shared_inbox
+      ? `This went to ${esc(p.sent_to || "this inbox")} for ${esc(p?.pm_name || "the project manager")}, who has no TradeDesk login of their own.`
+      : `You get this email when someone else makes you the project manager on a job.`) + `</p>` +
+    `</div></body></html>`;
+
+  const text = [
+    "New project assignment",
+    who + "  " + ref,
+    p?.customer_address || "",
+    "",
+    (p?.pm_name || "You") + ", you've been assigned as the project manager on this job" +
+      (p?.assigned_by ? " by " + p.assigned_by : "") + ".",
+    p?.stage ? "Stage: " + p.stage : "",
+    trades ? "Trades: " + trades : "",
+    p?.contract_amount != null ? "Contract amount: " + money(p.contract_amount) : "",
+    "",
+    "Open TradeDesk: " + app,
+    p?.shared_inbox ? "(Sent to " + (p.sent_to || "this inbox") + " for " + (p?.pm_name || "the project manager") + ".)" : "",
+  ].filter((l, i, a) => l !== "" || (i > 0 && a[i - 1] !== "")).join("\n");
+  return { subject, html, text };
+}
+
 async function send(from: string, to: string[], subject: string, html: string, text: string) {
   try {
     const res = await fetch("https://api.resend.com/emails", {
@@ -315,6 +381,8 @@ Deno.serve(async (req: Request) => {
       ({ subject, html, text } = renderFlags(q.payload));
     } else if (q.purpose === "health_alert") {
       ({ subject, html, text } = renderHealth(q.payload));
+    } else if (q.purpose === "pm_assigned") {
+      ({ subject, html, text } = renderPmAssigned(q.payload));
     } else {
       const [f] = await rest("job_finalizations?id=eq." + q.finalization_id + "&select=*")
         .then((r) => r.json()).catch(() => []);
@@ -330,7 +398,7 @@ Deno.serve(async (req: Request) => {
         continue;
       }
       const priorSent: any[] = await rest(
-        "email_outbound?job_id=eq." + f.job_id + "&status=eq.sent&select=id&limit=1")
+        "email_outbound?job_id=eq." + f.job_id + "&purpose=eq.gp_finalized&status=eq.sent&select=id&limit=1")
         .then((r) => r.json()).catch(() => []);
       const revised = Array.isArray(priorSent) && priorSent.length > 0;
       ({ subject, html, text } = render(job, f, revised, threshold));
