@@ -34,28 +34,51 @@ import { crm, db, DEFAULT_LOCATION, exchangeLocationToken, logSync } from "../_s
 
 const PIPELINE = Deno.env.get("GHL_PRODUCTION_PIPELINE_ID") || "ynllopdoIURk6CKPtjNg";
 
-// From marketplace.gohighlevel.com/docs/webhook/WebhookIntegrationGuide (verified 2026-11-10).
-const DEFAULT_PEM = `-----BEGIN PUBLIC KEY-----
+// GHL webhook signing keys, from marketplace.gohighlevel.com/docs/webhook/WebhookIntegrationGuide.
+// GHL rotated the Ed25519 key on 2026-12-21 07:30 UTC: every webhook from then on is
+// signed only with NEW_PEM. OLD_PEM is kept so a delayed retry signed before the cutover
+// still verifies; it can be removed once those retries have drained.
+// GHL_WEBHOOK_PUBLIC_KEY_ED25519, when set, is tried first (for a future rotation
+// without a code change). It is an extra key, not a replacement.
+const NEW_PEM = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAzhX2Zu2n99HuGVhwjXS13e9gkypdaI/p6YN8XLpFLOY=
+-----END PUBLIC KEY-----`;
+const OLD_PEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAi2HR1srL4o18O8BRa7gVJY7G7bupbN3H9AwJrHCDiOg=
 -----END PUBLIC KEY-----`;
-const PEM = Deno.env.get("GHL_WEBHOOK_PUBLIC_KEY_ED25519") || DEFAULT_PEM;
 
 function rawKeyFromPem(pem: string): Uint8Array {
   const b64 = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
   const der = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   return der.slice(der.length - 32); // SPKI for Ed25519 = 12-byte header + 32-byte key
 }
-const PUBKEY = rawKeyFromPem(PEM);
+
+const ENV_PEM = (Deno.env.get("GHL_WEBHOOK_PUBLIC_KEY_ED25519") || "").trim();
+const PUBKEYS: Uint8Array[] = [];
+for (const pem of [ENV_PEM, NEW_PEM, OLD_PEM]) {
+  if (!pem) continue;
+  try {
+    const k = rawKeyFromPem(pem);
+    if (k.length === 32 && !PUBKEYS.some((p) => p.every((b, i) => b === k[i]))) PUBKEYS.push(k);
+  } catch { console.error("unreadable webhook public key, skipped"); }
+}
+
+function verifyWithAnyKey(sig: Uint8Array, msg: Uint8Array): boolean {
+  for (const key of PUBKEYS) {
+    try { if (ed25519.verify(sig, msg, key)) return true; } catch { /* try the next key */ }
+  }
+  return false;
+}
 
 function verify(body: string, sigB64: string): boolean {
   let sig: Uint8Array;
   try { sig = Uint8Array.from(atob(sigB64.trim()), (c) => c.charCodeAt(0)); } catch { return false; }
   if (sig.length !== 64) return false;
   const enc = new TextEncoder();
-  try { if (ed25519.verify(sig, enc.encode(body), PUBKEY)) return true; } catch { /* fall through */ }
+  if (verifyWithAnyKey(sig, enc.encode(body))) return true;
   try {
     const re = JSON.stringify(JSON.parse(body));
-    if (re !== body) return ed25519.verify(sig, enc.encode(re), PUBKEY);
+    if (re !== body) return verifyWithAnyKey(sig, enc.encode(re));
   } catch { /* not JSON */ }
   return false;
 }
