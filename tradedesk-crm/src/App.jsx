@@ -5528,27 +5528,14 @@ function packLanes(segments) {
   return segments.reduce((m, s) => Math.max(m, s.lane + 1), 0);
 }
 
-function CalendarView({ ctx }) {
-  const { jobs, assigneeById, setSelectedJobId, search } = ctx;
-  const [mode, setMode] = useState("month");
-  const [cursor, setCursor] = useState(() => startOfMonth(new Date()));
-  const [roleFilter, setRoleFilter] = useState("all");
-  const [personFilter, setPersonFilter] = useState("all");
-  const [popover, setPopover] = useState(null);
-
-  const today = dayStart(new Date());
-  const monthStart = cursor;
-  const monthEnd = useMemo(
-    () => dayStart(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0)), [cursor]);
-  const daysInMonth = monthEnd.getDate();
-
-  /**
-   * Every booking that can be drawn. An assignment with no start date is a
-   * decision about who, not about when — it belongs on the card, and putting
-   * it somewhere arbitrary on the calendar would be a lie. No end date reads
-   * as a single day.
-   */
-  const events = useMemo(() => {
+/**
+ * Every booking that can be drawn. An assignment with no start date is a
+ * decision about who, not about when — it belongs on the card, and putting it
+ * somewhere arbitrary on the calendar would be a lie. No end date reads as a
+ * single day. Both Calendar tabs draw from this one list.
+ */
+function useCalendarEvents(jobs, assigneeById) {
+  return useMemo(() => {
     const out = [];
     jobs.forEach((j) => {
       (j.assignments || []).forEach((a) => {
@@ -5562,6 +5549,140 @@ function CalendarView({ ctx }) {
     });
     return out;
   }, [jobs, assigneeById]);
+}
+
+/**
+ * Where the SyncFlow calendar is published. Set VITE_SYNCFLOW_URL in Netlify
+ * to the app's published address; without it the tab explains what is missing.
+ */
+const SYNCFLOW_URL = String(import.meta.env.VITE_SYNCFLOW_URL || "").replace(/\/+$/, "");
+const SYNCFLOW_ORIGIN = (() => { try { return SYNCFLOW_URL ? new URL(SYNCFLOW_URL).origin : ""; } catch { return ""; } })();
+const CAL_TAB_KEY = "tradedesk-calendar-tab";
+
+const CALENDAR_TABS = [
+  { key: "crew", label: "Crew calendar", icon: Users },
+  { key: "syncflow", label: "SyncFlow", icon: CalendarCheck },
+];
+
+function CalendarView({ ctx }) {
+  const { jobs, assigneeById } = ctx;
+  const events = useCalendarEvents(jobs, assigneeById);
+  const [tab, setTab] = useState(() => {
+    try { return localStorage.getItem(CAL_TAB_KEY) === "syncflow" ? "syncflow" : "crew"; } catch { return "crew"; }
+  });
+  const choose = (key) => {
+    setTab(key);
+    try { localStorage.setItem(CAL_TAB_KEY, key); } catch { /* storage off — still switches */ }
+  };
+
+  return (
+    <div className="td-cal-wrap">
+      <div className="td-cal-tabs" role="tablist" aria-label="Calendar">
+        {CALENDAR_TABS.map((t) => (
+          <button key={t.key} type="button" role="tab" aria-selected={tab === t.key}
+            className={cls("td-cal-tab", tab === t.key && "active")} onClick={() => choose(t.key)}>
+            <t.icon size={14} /> {t.label}
+          </button>
+        ))}
+      </div>
+      {tab === "syncflow"
+        ? <SyncFlowCalendar ctx={ctx} events={events} />
+        : <CrewCalendar ctx={ctx} events={events} />}
+    </div>
+  );
+}
+
+/** "2026-12-21T00:00:00" in the browser's zone, which is how SyncFlow reads all-day events. */
+const localIso = (d) => {
+  const p = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "T00:00:00";
+};
+
+/**
+ * The same bookings the crew calendar draws, in the shape SyncFlow takes. Days
+ * only, so each one is all-day and ends at midnight after its last day. The
+ * trade picks SyncFlow's colour; a service visit is "service" whatever the trade.
+ */
+const toSyncFlowBooking = (ev) => {
+  const person = ev.person ? ev.person.name : "Unassigned";
+  const trade = ev.assignment.role === "service" ? "service" : (ev.job.trade || "roofing");
+  return {
+    id: String(ev.id),
+    jobId: String(ev.job.id),
+    title: person + " · " + shortAddress(ev.job),
+    start: localIso(ev.start),
+    end: localIso(addDaysTo(ev.end, 1)),
+    allDay: true,
+    category: trade,
+    location: ev.job.customerAddress || "",
+    notes: [ev.job.customerName, jobRef(ev.job), assigneeRole(ev.assignment.role).label].filter(Boolean).join(" · "),
+    person,
+  };
+};
+
+/**
+ * SyncFlow, the scheduling calendar built for Sean's and Kenny's service
+ * bookings, shown in a frame. It is fed the bookings above over postMessage
+ * once it says it is ready, and again whenever they change. Clicking a booking
+ * there opens its job card here; bookings are still made on the job card.
+ */
+function SyncFlowCalendar({ ctx, events }) {
+  const { setSelectedJobId } = ctx;
+  const frameRef = useRef(null);
+  // Counts "ready" messages, so a SyncFlow that reloads inside the frame is fed again.
+  const [ready, setReady] = useState(0);
+
+  const bookings = useMemo(() => events.map(toSyncFlowBooking), [events]);
+
+  useEffect(() => {
+    if (!SYNCFLOW_ORIGIN) return undefined;
+    const onMessage = (e) => {
+      if (e.origin !== SYNCFLOW_ORIGIN) return;
+      if (!frameRef.current || e.source !== frameRef.current.contentWindow) return;
+      const d = e.data || {};
+      if (d.source !== "syncflow") return;
+      if (d.type === "ready") setReady((n) => n + 1);
+      if (d.type === "open-job" && d.jobId) setSelectedJobId(d.jobId);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [setSelectedJobId]);
+
+  useEffect(() => {
+    if (!ready || !frameRef.current || !frameRef.current.contentWindow) return;
+    frameRef.current.contentWindow.postMessage({ source: "tradedesk", type: "bookings", bookings }, SYNCFLOW_ORIGIN);
+  }, [ready, bookings]);
+
+  if (!SYNCFLOW_ORIGIN) {
+    return (
+      <div className="td-panel">
+        <EmptyState icon={CalendarCheck} title="SyncFlow is not connected yet"
+          sub="Set VITE_SYNCFLOW_URL in Netlify to the SyncFlow app's published address, then redeploy." />
+      </div>
+    );
+  }
+
+  return (
+    <div className="td-panel td-syncflow">
+      <iframe ref={frameRef} className="td-syncflow-frame" title="SyncFlow calendar"
+        src={SYNCFLOW_URL + "/?embed=tradedesk"} />
+    </div>
+  );
+}
+
+function CrewCalendar({ ctx, events }) {
+  const { assigneeById, setSelectedJobId, search } = ctx;
+  const [mode, setMode] = useState("month");
+  const [cursor, setCursor] = useState(() => startOfMonth(new Date()));
+  const [roleFilter, setRoleFilter] = useState("all");
+  const [personFilter, setPersonFilter] = useState("all");
+  const [popover, setPopover] = useState(null);
+
+  const today = dayStart(new Date());
+  const monthStart = cursor;
+  const monthEnd = useMemo(
+    () => dayStart(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0)), [cursor]);
+  const daysInMonth = monthEnd.getDate();
 
   const needle = search.trim().toLowerCase();
   const filtered = useMemo(() => events.filter((ev) => {
@@ -6960,6 +7081,15 @@ function GlobalStyle() {
       .td-cal-nav { display: flex; align-items: center; gap: 6px; }
       .td-cal-month { font-family: 'Oswald', sans-serif; font-size: 16px; font-weight: 600; margin-left: 6px; }
       .td-cal-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .td-cal-wrap { display: flex; flex-direction: column; gap: 12px; }
+      .td-cal-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--td-border); }
+      .td-cal-tab { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border: none; background: none;
+        border-bottom: 2px solid transparent; margin-bottom: -1px; cursor: pointer; font: inherit; font-size: 13px;
+        font-weight: 600; color: var(--td-muted, inherit); opacity: 0.7; }
+      .td-cal-tab:hover { opacity: 1; }
+      .td-cal-tab.active { opacity: 1; border-bottom-color: var(--td-ink); color: var(--td-ink); }
+      .td-syncflow { padding: 0; overflow: hidden; }
+      .td-syncflow-frame { display: block; width: 100%; height: calc(100dvh - 190px); min-height: 560px; border: 0; }
       .td-cal-modes { display: flex; border: 1px solid var(--td-border); border-radius: var(--td-radius); overflow: hidden; }
       .td-cal-mode { display: flex; align-items: center; gap: 5px; padding: 6px 10px; border: none;
         background: var(--td-card); font-size: 12px; font-weight: 600; color: var(--td-muted); cursor: pointer; }
