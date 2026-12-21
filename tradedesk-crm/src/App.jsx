@@ -5720,6 +5720,32 @@ function SyncFlowCalendar({ ctx, events }) {
       roles: scheduledRoleKeys().map((k) => ({ key: k, label: assigneeRole(k).label })),
       // True when there is at least one job this user may book crews on.
       canManage: jobs.some((j) => canBookCrew(j)),
+      // Customers on live jobs, for SyncFlow's Sean / Kenny booking form. One
+      // row per person: the same email or phone on two jobs is one contact.
+      contacts: (() => {
+        const seen = new Set();
+        const out = [];
+        jobs.filter((j) => !deadStatus(j)).sort((a, b) => (b.number || 0) - (a.number || 0)).forEach((j) => {
+          const name = String(j.customerName || "").trim();
+          if (!name) return;
+          const email = String(j.customerEmail || "").trim();
+          const phone = String(j.customerPhone || "").trim();
+          const key = (email || phone || name + "|" + (j.customerAddress || "")).toLowerCase();
+          if (seen.has(key)) return;
+          seen.add(key);
+          const parts = name.split(/\s+/);
+          out.push({
+            id: String(j.id),
+            name,
+            firstName: parts[0] || name,
+            lastName: parts.slice(1).join(" "),
+            email,
+            phone,
+            address: j.customerAddress || "",
+          });
+        });
+        return out;
+      })(),
     };
   }, [jobs, assignees, events, canBookCrew]);
 
