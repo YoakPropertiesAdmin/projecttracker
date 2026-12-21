@@ -5697,6 +5697,28 @@ function SyncFlowCalendar({ ctx, events }) {
   const bookings = useMemo(() => events.map(toSyncFlowBooking), [events]);
 
   /**
+   * Sean's and Kenny's appointments from their GHL service calendars, so a
+   * slot booked from SyncFlow (or in GHL) shows on the calendar. Re-read when
+   * SyncFlow says it booked one, and every few minutes while the tab is open.
+   */
+  const [appointments, setAppointments] = useState([]);
+  const [apptTick, setApptTick] = useState(0);
+  useEffect(() => {
+    if (!SYNCFLOW_ORIGIN) return undefined;
+    let live = true;
+    const now = Date.now();
+    repo.serviceAppointments(now - 90 * 86400000, now + 180 * 86400000)
+      .then((list) => { if (live) setAppointments(list); })
+      .catch((e) => { if (live) setNotice(e.message || "Couldn't load Sean's and Kenny's appointments."); });
+    return () => { live = false; };
+  }, [apptTick]);
+  useEffect(() => {
+    if (!SYNCFLOW_ORIGIN) return undefined;
+    const t = setInterval(() => setApptTick((n) => n + 1), 5 * 60000);
+    return () => clearInterval(t);
+  }, []);
+
+  /**
    * What SyncFlow's booking form offers: live jobs, people on scheduled roles
    * (retired ones only where they are already booked, as on the job card),
    * and whether this user may book or remove people at all.
@@ -5763,6 +5785,11 @@ function SyncFlowCalendar({ ctx, events }) {
       const c = ctxRef.current;
       if (d.type === "ready") setReady((n) => n + 1);
       if (d.type === "open-job" && d.jobId) c.setSelectedJobId(d.jobId);
+      if (d.type === "refresh-appointments") {
+        // GHL can take a moment to list a new booking; read now and again shortly.
+        setApptTick((n) => n + 1);
+        setTimeout(() => setApptTick((n) => n + 1), 4000);
+      }
       if (d.type === "save-booking" && d.booking) {
         const b = { ...d.booking };
         const why = checkSyncFlowBooking(c, { type: d.type, jobId: b.jobId, booking: b });
@@ -5789,8 +5816,8 @@ function SyncFlowCalendar({ ctx, events }) {
   useEffect(() => {
     if (!ready || !frameRef.current || !frameRef.current.contentWindow) return;
     frameRef.current.contentWindow.postMessage(
-      { source: "tradedesk", type: "bookings", bookings, options }, SYNCFLOW_ORIGIN);
-  }, [ready, bookings, options]);
+      { source: "tradedesk", type: "bookings", bookings, options, appointments }, SYNCFLOW_ORIGIN);
+  }, [ready, bookings, options, appointments]);
 
   if (!SYNCFLOW_ORIGIN) {
     return (
