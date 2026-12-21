@@ -968,6 +968,26 @@ export default function App() {
   // calendar asks for them once per block. A map beats a find() per render.
   const assigneeById = useMemo(() => new Map(assignees.map((a) => [a.id, a])), [assignees]);
 
+  // Who is signed in, so a project manager can be recognised on their own jobs.
+  const [authUserId, setAuthUserId] = useState(null);
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    supabase.auth.getUser().then(({ data }) => setAuthUserId((data && data.user && data.user.id) || null));
+  }, []);
+
+  /**
+   * May this user put crews on, and take them off, this job? The office always
+   * may; a project manager may on the jobs they are PM of. Same rule as the
+   * database's pm_can_assign / is_job_pm, so the screen never offers a save
+   * the database would refuse.
+   */
+  const canBookCrew = React.useCallback((job) => {
+    if (isAdmin) return true;
+    if (!job || !authUserId) return false;
+    return (job.assignments || []).some((a) =>
+      a.role === "project_manager" && (assigneeById.get(a.assigneeId) || {}).userId === authUserId);
+  }, [isAdmin, authUserId, assigneeById]);
+
   // Per vendor: paid, pending (gross bills), credits, and owed = pending less
   // the open-bill credits taken against those bills. onAccount is credit the
   // vendor still holds for us; refund is credit coming back as a check.
@@ -1364,7 +1384,7 @@ export default function App() {
 
   const ctx = {
     data: safeData, jobs, vendors, vendorNames, vendorSpend,
-    assignees, assigneeById,
+    assignees, assigneeById, canBookCrew,
     role, isAdmin, isSuperAdmin, reload,
     reviewRows, reviewRecent, reviewLoading, reviewError, loadReview,
     addJob, updateJob, deleteJob,
@@ -3414,10 +3434,10 @@ function JobAssignments({ ctx, job }) {
 
 function AssignmentRole({ ctx, job, roleKey }) {
   const { assignees, assigneeById, addAssignment, updateAssignment, removeAssignment } = ctx;
-  // Who is on a job is the office's call. A project manager can move the dates
-  // of a crew already booked — that is the whole point of giving them the
-  // calendar — but cannot put someone on a job or take them off it.
-  const canManage = ctx.isAdmin;
+  // The office puts anyone on a job. A project manager books and removes crews
+  // (installers, service) on the jobs they manage, but not the PM role itself,
+  // and can always move the dates of a crew already booked.
+  const canManage = ctx.isAdmin || (roleKey !== "project_manager" && ctx.canBookCrew(job));
   const role = assigneeRole(roleKey);
   const [pick, setPick] = useState("");
   const [newName, setNewName] = useState("");
@@ -5626,15 +5646,16 @@ const YMD = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
  * A booking SyncFlow asks to save or remove, checked against the same rules as
- * the job card before it goes through the same save: the office books and
- * removes people; anyone else may only move the dates of a crew already on a
- * job they can see. Returns null when the request is fine, else why not.
+ * the job card before it goes through the same save: the office, and a project
+ * manager on their own jobs, book and remove crews; anyone else may only move
+ * the dates of a crew already on a job they can see. Returns null when the
+ * request is fine, else why not.
  */
 function checkSyncFlowBooking(ctx, d) {
   const job = ctx.jobs.find((j) => j.id === d.jobId);
   if (!job) return "That job is not one you can see.";
   if (d.type === "remove-booking") {
-    if (!ctx.isAdmin) return "Only the office can take someone off a job.";
+    if (!ctx.canBookCrew(job)) return "Only the office or this job's project manager can take someone off it.";
     if (!(job.assignments || []).some((a) => a.id === d.assignmentId)) return "That booking is gone already.";
     return null;
   }
@@ -5645,7 +5666,7 @@ function checkSyncFlowBooking(ctx, d) {
   const person = ctx.assigneeById.get(b.assigneeId);
   if (!person || person.role !== b.role) return "Pick someone for that role.";
   if (!b.assignmentId) {
-    if (!ctx.isAdmin) return "Only the office can put someone on a job.";
+    if (!ctx.canBookCrew(job)) return "Only the office or this job's project manager can book a crew on it.";
     if (!person.active) return person.name + " is retired.";
     return null;
   }
@@ -5667,7 +5688,7 @@ function checkSyncFlowBooking(ctx, d) {
  * Moving a booking changes only its dates, the same as on the job card.
  */
 function SyncFlowCalendar({ ctx, events }) {
-  const { jobs, assignees, isAdmin } = ctx;
+  const { jobs, assignees, canBookCrew } = ctx;
   const frameRef = useRef(null);
   // Counts "ready" messages, so a SyncFlow that reloads inside the frame is fed again.
   const [ready, setReady] = useState(0);
@@ -5690,15 +5711,17 @@ function SyncFlowCalendar({ ctx, events }) {
           id: String(j.id),
           label: (j.customerName || "Job") + " · " + jobRef(j),
           sub: j.customerAddress || "",
+          canBook: canBookCrew(j),
         })),
       people: assignees
         .filter((p) => assigneeRole(p.role).scheduled && (p.active || booked.has(p.id)))
         .sort((a, b) => a.name.localeCompare(b.name))
         .map((p) => ({ id: p.id, name: p.name, role: p.role })),
       roles: scheduledRoleKeys().map((k) => ({ key: k, label: assigneeRole(k).label })),
-      canManage: Boolean(isAdmin),
+      // True when there is at least one job this user may book crews on.
+      canManage: jobs.some((j) => canBookCrew(j)),
     };
-  }, [jobs, assignees, events, isAdmin]);
+  }, [jobs, assignees, events, canBookCrew]);
 
   // The latest ctx for the message handler, without re-subscribing on every render.
   const ctxRef = useRef(ctx);
