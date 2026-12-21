@@ -968,6 +968,26 @@ export default function App() {
   // calendar asks for them once per block. A map beats a find() per render.
   const assigneeById = useMemo(() => new Map(assignees.map((a) => [a.id, a])), [assignees]);
 
+  // Who is signed in, so a project manager can be recognised on their own jobs.
+  const [authUserId, setAuthUserId] = useState(null);
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    supabase.auth.getUser().then(({ data }) => setAuthUserId((data && data.user && data.user.id) || null));
+  }, []);
+
+  /**
+   * May this user put crews on, and take them off, this job? The office always
+   * may; a project manager may on the jobs they are PM of. Same rule as the
+   * database's pm_can_assign / is_job_pm, so the screen never offers a save
+   * the database would refuse.
+   */
+  const canBookCrew = React.useCallback((job) => {
+    if (isAdmin) return true;
+    if (!job || !authUserId) return false;
+    return (job.assignments || []).some((a) =>
+      a.role === "project_manager" && (assigneeById.get(a.assigneeId) || {}).userId === authUserId);
+  }, [isAdmin, authUserId, assigneeById]);
+
   // Per vendor: paid, pending (gross bills), credits, and owed = pending less
   // the open-bill credits taken against those bills. onAccount is credit the
   // vendor still holds for us; refund is credit coming back as a check.
@@ -1364,7 +1384,7 @@ export default function App() {
 
   const ctx = {
     data: safeData, jobs, vendors, vendorNames, vendorSpend,
-    assignees, assigneeById,
+    assignees, assigneeById, canBookCrew,
     role, isAdmin, isSuperAdmin, reload,
     reviewRows, reviewRecent, reviewLoading, reviewError, loadReview,
     addJob, updateJob, deleteJob,
@@ -3414,10 +3434,10 @@ function JobAssignments({ ctx, job }) {
 
 function AssignmentRole({ ctx, job, roleKey }) {
   const { assignees, assigneeById, addAssignment, updateAssignment, removeAssignment } = ctx;
-  // Who is on a job is the office's call. A project manager can move the dates
-  // of a crew already booked — that is the whole point of giving them the
-  // calendar — but cannot put someone on a job or take them off it.
-  const canManage = ctx.isAdmin;
+  // The office puts anyone on a job. A project manager books and removes crews
+  // (installers, service) on the jobs they manage, but not the PM role itself,
+  // and can always move the dates of a crew already booked.
+  const canManage = ctx.isAdmin || (roleKey !== "project_manager" && ctx.canBookCrew(job));
   const role = assigneeRole(roleKey);
   const [pick, setPick] = useState("");
   const [newName, setNewName] = useState("");
@@ -5617,22 +5637,95 @@ const toSyncFlowBooking = (ev) => {
     location: ev.job.customerAddress || "",
     notes: [ev.job.customerName, jobRef(ev.job), assigneeRole(ev.assignment.role).label].filter(Boolean).join(" · "),
     person,
+    role: ev.assignment.role,
+    assigneeId: ev.assignment.assigneeId,
   };
 };
+
+const YMD = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * A booking SyncFlow asks to save or remove, checked against the same rules as
+ * the job card before it goes through the same save: the office, and a project
+ * manager on their own jobs, book and remove crews; anyone else may only move
+ * the dates of a crew already on a job they can see. Returns null when the
+ * request is fine, else why not.
+ */
+function checkSyncFlowBooking(ctx, d) {
+  const job = ctx.jobs.find((j) => j.id === d.jobId);
+  if (!job) return "That job is not one you can see.";
+  if (d.type === "remove-booking") {
+    if (!ctx.canBookCrew(job)) return "Only the office or this job's project manager can take someone off it.";
+    if (!(job.assignments || []).some((a) => a.id === d.assignmentId)) return "That booking is gone already.";
+    return null;
+  }
+  const b = d.booking;
+  if (!assigneeRole(b.role).scheduled || !ASSIGNEE_ROLES[b.role]) return "That role is not booked on the calendar.";
+  if (!YMD.test(b.startDate || "") || !YMD.test(b.endDate || "")) return "Those dates did not come through.";
+  if (b.endDate < b.startDate) return "The last day is before the first day.";
+  const person = ctx.assigneeById.get(b.assigneeId);
+  if (!person || person.role !== b.role) return "Pick someone for that role.";
+  if (!b.assignmentId) {
+    if (!ctx.canBookCrew(job)) return "Only the office or this job's project manager can book a crew on it.";
+    if (!person.active) return person.name + " is retired.";
+    return null;
+  }
+  const current = (job.assignments || []).find((a) => a.id === b.assignmentId);
+  if (!current) return "That booking is gone already.";
+  // As on the job card, a booking's person and role are fixed; only its dates move.
+  if (current.assigneeId !== b.assigneeId || current.role !== b.role) {
+    return "To change who is booked, remove the booking and book the new person.";
+  }
+  return null;
+}
 
 /**
  * SyncFlow, the scheduling calendar built for Sean's and Kenny's service
  * bookings, shown in a frame. It is fed the bookings above over postMessage
- * once it says it is ready, and again whenever they change. Clicking a booking
- * there opens its job card here; bookings are still made on the job card.
+ * once it says it is ready, and again whenever they change. Crews can be
+ * booked, moved and removed from there: each request comes back here, is
+ * checked like the job card, and goes through the job card's own save.
+ * Moving a booking changes only its dates, the same as on the job card.
  */
 function SyncFlowCalendar({ ctx, events }) {
-  const { setSelectedJobId } = ctx;
+  const { jobs, assignees, canBookCrew } = ctx;
   const frameRef = useRef(null);
   // Counts "ready" messages, so a SyncFlow that reloads inside the frame is fed again.
   const [ready, setReady] = useState(0);
+  const [notice, setNotice] = useState("");
 
   const bookings = useMemo(() => events.map(toSyncFlowBooking), [events]);
+
+  /**
+   * What SyncFlow's booking form offers: live jobs, people on scheduled roles
+   * (retired ones only where they are already booked, as on the job card),
+   * and whether this user may book or remove people at all.
+   */
+  const options = useMemo(() => {
+    const booked = new Set(events.map((ev) => ev.assignment.assigneeId));
+    return {
+      jobs: jobs
+        .filter((j) => !deadStatus(j) && !isPaidCompleted(j))
+        .sort((a, b) => (b.number || 0) - (a.number || 0))
+        .map((j) => ({
+          id: String(j.id),
+          label: (j.customerName || "Job") + " · " + jobRef(j),
+          sub: j.customerAddress || "",
+          canBook: canBookCrew(j),
+        })),
+      people: assignees
+        .filter((p) => assigneeRole(p.role).scheduled && (p.active || booked.has(p.id)))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((p) => ({ id: p.id, name: p.name, role: p.role })),
+      roles: scheduledRoleKeys().map((k) => ({ key: k, label: assigneeRole(k).label })),
+      // True when there is at least one job this user may book crews on.
+      canManage: jobs.some((j) => canBookCrew(j)),
+    };
+  }, [jobs, assignees, events, canBookCrew]);
+
+  // The latest ctx for the message handler, without re-subscribing on every render.
+  const ctxRef = useRef(ctx);
+  ctxRef.current = ctx;
 
   useEffect(() => {
     if (!SYNCFLOW_ORIGIN) return undefined;
@@ -5641,17 +5734,37 @@ function SyncFlowCalendar({ ctx, events }) {
       if (!frameRef.current || e.source !== frameRef.current.contentWindow) return;
       const d = e.data || {};
       if (d.source !== "syncflow") return;
+      const c = ctxRef.current;
       if (d.type === "ready") setReady((n) => n + 1);
-      if (d.type === "open-job" && d.jobId) setSelectedJobId(d.jobId);
+      if (d.type === "open-job" && d.jobId) c.setSelectedJobId(d.jobId);
+      if (d.type === "save-booking" && d.booking) {
+        const b = { ...d.booking };
+        const why = checkSyncFlowBooking(c, { type: d.type, jobId: b.jobId, booking: b });
+        if (why) { setNotice(why); return; }
+        setNotice("");
+        if (b.assignmentId) {
+          c.updateAssignment(b.jobId, b.assignmentId, { startDate: b.startDate, endDate: b.endDate });
+        } else {
+          c.addAssignment({ jobId: b.jobId, role: b.role, assigneeId: b.assigneeId,
+            startDate: b.startDate, endDate: b.endDate });
+        }
+      }
+      if (d.type === "remove-booking") {
+        const why = checkSyncFlowBooking(c, d);
+        if (why) { setNotice(why); return; }
+        setNotice("");
+        c.removeAssignment(d.jobId, d.assignmentId);
+      }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [setSelectedJobId]);
+  }, []);
 
   useEffect(() => {
     if (!ready || !frameRef.current || !frameRef.current.contentWindow) return;
-    frameRef.current.contentWindow.postMessage({ source: "tradedesk", type: "bookings", bookings }, SYNCFLOW_ORIGIN);
-  }, [ready, bookings]);
+    frameRef.current.contentWindow.postMessage(
+      { source: "tradedesk", type: "bookings", bookings, options }, SYNCFLOW_ORIGIN);
+  }, [ready, bookings, options]);
 
   if (!SYNCFLOW_ORIGIN) {
     return (
@@ -5664,6 +5777,12 @@ function SyncFlowCalendar({ ctx, events }) {
 
   return (
     <div className="td-panel td-syncflow">
+      {notice && (
+        <div className="td-syncflow-notice" role="alert">
+          {notice}
+          <IconBtn icon={X} title="Dismiss" onClick={() => setNotice("")} />
+        </div>
+      )}
       <iframe ref={frameRef} className="td-syncflow-frame" title="SyncFlow calendar"
         src={SYNCFLOW_URL + "/?embed=tradedesk"} />
     </div>
@@ -7089,6 +7208,8 @@ function GlobalStyle() {
       .td-cal-tab:hover { opacity: 1; }
       .td-cal-tab.active { opacity: 1; border-bottom-color: var(--td-ink); color: var(--td-ink); }
       .td-syncflow { padding: 0; overflow: hidden; }
+      .td-syncflow-notice { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+        padding: 8px 12px; font-size: 13px; background: #FCEBDD; color: #7A2E0B; border-bottom: 1px solid var(--td-border); }
       .td-syncflow-frame { display: block; width: 100%; height: calc(100dvh - 190px); min-height: 560px; border: 0; }
       .td-cal-modes { display: flex; border: 1px solid var(--td-border); border-radius: var(--td-radius); overflow: hidden; }
       .td-cal-mode { display: flex; align-items: center; gap: 5px; padding: 6px 10px; border: none;
