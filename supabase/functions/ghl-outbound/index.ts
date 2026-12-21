@@ -20,6 +20,10 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
  * A row with no target_stage_name is a STATUS-ONLY write (TradeDesk marked the
  * job lost, or reopened it). Same rules: read first and skip if GHL already has
  * that status, write, then re-read and confirm the status stuck.
+ *
+ * It also drains public.ghl_contact_owner_queue: a project manager assigned in
+ * TradeDesk becomes the assigned user on the job's GHL contact. That write needs
+ * the private integration token to have the contacts.write scope.
  */
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -123,6 +127,68 @@ async function writeStatus(row: any, dry: boolean) {
   return { id: row.id, outcome: "not-applied", name: opp.name, expected: want, actual: now };
 }
 
+/**
+ * Update a contact-owner row only while it still asks for the same user. A newer
+ * assignment rewrites the pending row in place; it must stay pending.
+ */
+const patchOwnerRow = (row: any, patch: Record<string, unknown>) =>
+  fetch(SUPABASE_URL + "/rest/v1/ghl_contact_owner_queue?id=eq." + row.id +
+        "&status=eq.pending&ghl_user_id=eq." + encodeURIComponent(row.ghl_user_id),
+        { method: "PATCH", headers: svc, body: JSON.stringify(patch) });
+
+/** Set the contact's assigned user. Read, skip-if-same, write, confirm. */
+async function writeContactOwner(row: any, dry: boolean) {
+  const path = "/contacts/" + encodeURIComponent(row.contact_id);
+  const base = { id: row.id, contact: row.contact_id, pm: row.pm_name };
+  const attempts = row.attempts + 1;
+  const retry = async (last_error: string) => {
+    await patchOwnerRow(row, { status: attempts >= MAX_ATTEMPTS ? "failed" : "pending", attempts, last_error });
+    return { ...base, outcome: "retry", error: last_error };
+  };
+
+  const cur = await ghl(path);
+  if (!cur.ok || !cur.body?.contact) return await retry("read failed: HTTP " + cur.status);
+  const had = cur.body.contact.assignedTo || null;
+
+  if (had === row.ghl_user_id) {
+    if (!dry) await patchOwnerRow(row, { status: "skipped", attempts, sent_at: new Date().toISOString(),
+      last_error: null, note: "already assigned to " + row.pm_name });
+    return { ...base, outcome: "already-there" };
+  }
+  if (dry) return { ...base, outcome: "would-assign", from: had, to: row.ghl_user_id };
+
+  const put = await ghl(path, { method: "PUT", body: JSON.stringify({ assignedTo: row.ghl_user_id }) });
+  if (!put.ok) return await retry("HTTP " + put.status + " " + JSON.stringify(put.body).slice(0, 200));
+
+  // CONFIRM. A 200 is not proof the owner changed.
+  await sleep(1200);
+  const after = await ghl(path);
+  const now = after.body?.contact?.assignedTo || null;
+  if (now !== row.ghl_user_id) {
+    return await retry("GHL accepted the write (HTTP 200) but the contact's user is " +
+      (after.ok ? (now || "(none)") : "(re-read failed: HTTP " + after.status + ")") + ", not " + row.ghl_user_id +
+      ". Something is reverting it — check for a GHL workflow that assigns contacts.");
+  }
+  await patchOwnerRow(row, { status: "sent", attempts, sent_at: new Date().toISOString(), last_error: null,
+    note: "assigned user " + (had || "(none)") + " -> " + row.ghl_user_id + " (confirmed)" });
+  return { ...base, outcome: "assigned", from: had, to: row.ghl_user_id };
+}
+
+async function drainContactOwners(dry: boolean) {
+  const rows = await fetch(
+    SUPABASE_URL + "/rest/v1/ghl_contact_owner_queue?status=eq.pending&attempts=lt." + MAX_ATTEMPTS +
+    "&select=id,contact_id,ghl_user_id,pm_name,attempts&order=created_at.asc&limit=50",
+    { headers: svc }).then((r) => r.json()).catch(() => []);
+  const out: any[] = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    // One bad contact must not hold up the stage moves behind it.
+    try { out.push(await writeContactOwner(row, dry)); }
+    catch (e) { out.push({ id: row.id, outcome: "error", error: String(e) }); }
+    await sleep(150);
+  }
+  return out;
+}
+
 Deno.serve(async (req: Request) => {
   const url = new URL(req.url);
   const auth = req.headers.get("authorization") || "";
@@ -143,12 +209,14 @@ Deno.serve(async (req: Request) => {
 
   const dry = url.searchParams.get("dry") === "1";
 
+  const contactOwners = await drainContactOwners(dry);
+
   const pending: any[] = await fetch(
     SUPABASE_URL + "/rest/v1/ghl_outbound?status=eq.pending&attempts=lt." + MAX_ATTEMPTS +
     "&select=id,job_id,opportunity_id,target_stage_name,set_status,attempts&order=created_at.asc&limit=50",
     { headers: svc }).then((r) => r.json()).catch(() => []);
 
-  if (!pending.length) return json(200, { drained: 0, note: "nothing pending" });
+  if (!pending.length) return json(200, { drained: 0, note: "nothing pending", contactOwners });
 
   const results: any[] = [];
 
@@ -158,11 +226,11 @@ Deno.serve(async (req: Request) => {
     await sleep(150);
   }
   const stageRows = pending.filter((r) => r.target_stage_name);
-  if (!stageRows.length) return json(200, { drained: pending.length, dryRun: dry, results });
+  if (!stageRows.length) return json(200, { drained: pending.length, dryRun: dry, results, contactOwners });
 
   const pipes = await ghl("/opportunities/pipelines?locationId=" + LOCATION);
   const prod = (pipes.body?.pipelines || []).find((p: any) => p.id === PIPELINE);
-  if (!prod) return json(200, { error: "could not read the Production pipeline", status: pipes.status, results });
+  if (!prod) return json(200, { error: "could not read the Production pipeline", status: pipes.status, results, contactOwners });
   const stageId = new Map<string, string>((prod.stages || []).map((s: any) => [norm(s.name), s.id]));
   const stageNameById = new Map<string, string>((prod.stages || []).map((s: any) => [s.id, s.name]));
 
@@ -253,5 +321,5 @@ Deno.serve(async (req: Request) => {
     await sleep(150);
   }
 
-  return json(200, { drained: pending.length, dryRun: dry, results });
+  return json(200, { drained: pending.length, dryRun: dry, results, contactOwners });
 });
