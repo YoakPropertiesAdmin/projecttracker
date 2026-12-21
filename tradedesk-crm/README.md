@@ -74,12 +74,17 @@ closed; accounts are issued from the Supabase dashboard
 ```
 VITE_SUPABASE_URL=https://<project-ref>.supabase.co
 VITE_SUPABASE_ANON_KEY=<publishable key>
+VITE_SYNCFLOW_URL=https://traddeskservices.vibepreview.app
 ```
 
 Both are public by design; see `.env.example`. Locally, copy it to
 `.env.local`. On Netlify they live under Site configuration -> Environment
 variables. With neither set, the app falls back to browser localStorage so
 `npm run dev` still runs without credentials.
+
+`VITE_SYNCFLOW_URL` is where the SyncFlow calendar is published. The Calendar
+page's SyncFlow tab frames it and feeds it TradeDesk's bookings; without it
+the tab says SyncFlow is not connected.
 
 ### How writes work
 
