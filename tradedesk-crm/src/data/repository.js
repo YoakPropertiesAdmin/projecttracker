@@ -756,6 +756,20 @@ const supabaseRepo = {
     return { notes: data.notes || [], stale: Boolean(data.stale), inGhl: Boolean(data.in_ghl) };
   },
 
+  /**
+   * Sean's and Kenny's GHL service appointments between start and end (ms),
+   * read through the td-calendar-events edge function. Shown on the SyncFlow tab.
+   */
+  async serviceAppointments(start, end) {
+    const { data, error } = await supabase.functions.invoke("td-calendar-events", { body: { start, end } });
+    if (error) {
+      let msg = "";
+      try { msg = (await error.context.json()).error || ""; } catch { /* not JSON */ }
+      throw new Error(msg || "Couldn't load Sean's and Kenny's appointments.");
+    }
+    return Array.isArray(data?.appointments) ? data.appointments : [];
+  },
+
   async whoAmI() {
     const { data } = await supabase.auth.getUser();
     return (data && data.user && data.user.email) || "unknown";
@@ -1068,6 +1082,8 @@ const localRepo = {
   async unlinkJob() { throw new Error("linking jobs needs Supabase"); },
   async loadScheduleReview() { return []; },
   async loadScheduleReviewRecent() { return []; },
+  // Dev-only stand-in for td-calendar-events: no GHL here.
+  async serviceAppointments() { return []; },
   async whoAmI() { return "local"; },
   async resolveScheduleReview() { throw new Error("the review queue needs Supabase"); },
   async undoScheduleReview() { throw new Error("the review queue needs Supabase"); },
